@@ -1,0 +1,279 @@
+{
+  "instance_id": "2025-07-28_full",
+  "date": "2025-07-28",
+  "selected_method": "IMPROVED_HEURISTIC",
+  "status": "FEASIBLE",
+  "objective_value": 11562.88,
+  "solve_time_sec": 0.005,
+  "vehicles_used": 2,
+  "routes": [
+    {
+      "vehicle_id": "V1",
+      "route": "DEPOT -> U14(06:00) -> U10(06:30) -> D03(07:01) -> D01(08:02) -> D05(09:16) -> D04(11:29) -> DEPOT",
+      "stops": [
+        {
+          "node": "U14",
+          "arrival_time": "06:00",
+          "arrival_minutes": 360.0
+        },
+        {
+          "node": "U10",
+          "arrival_time": "06:30",
+          "arrival_minutes": 389.65
+        },
+        {
+          "node": "D03",
+          "arrival_time": "07:01",
+          "arrival_minutes": 421.35
+        },
+        {
+          "node": "D01",
+          "arrival_time": "08:02",
+          "arrival_minutes": 482.35
+        },
+        {
+          "node": "D05",
+          "arrival_time": "09:16",
+          "arrival_minutes": 556.5
+        },
+        {
+          "node": "D04",
+          "arrival_time": "11:29",
+          "arrival_minutes": 689.25
+        }
+      ]
+    },
+    {
+      "vehicle_id": "V3",
+      "route": "DEPOT -> U06(06:00) -> U04(06:17) -> U07(06:32) -> U05(06:46) -> U11(06:59) -> U12(07:15) -> U13(07:32) -> U09(07:55) -> U01(08:35) -> U02(08:50) -> U15(09:18) -> U03(09:33) -> U08(09:57) -> D02(11:48) -> DEPOT",
+      "stops": [
+        {
+          "node": "U06",
+          "arrival_time": "06:00",
+          "arrival_minutes": 360.0
+        },
+        {
+          "node": "U04",
+          "arrival_time": "06:17",
+          "arrival_minutes": 377.35
+        },
+        {
+          "node": "U07",
+          "arrival_time": "06:32",
+          "arrival_minutes": 392.05
+        },
+        {
+          "node": "U05",
+          "arrival_time": "06:46",
+          "arrival_minutes": 406.45
+        },
+        {
+          "node": "U11",
+          "arrival_time": "06:59",
+          "arrival_minutes": 419.0
+        },
+        {
+          "node": "U12",
+          "arrival_time": "07:15",
+          "arrival_minutes": 434.85
+        },
+        {
+          "node": "U13",
+          "arrival_time": "07:32",
+          "arrival_minutes": 452.1
+        },
+        {
+          "node": "U09",
+          "arrival_time": "07:55",
+          "arrival_minutes": 474.6
+        },
+        {
+          "node": "U01",
+          "arrival_time": "08:35",
+          "arrival_minutes": 514.9
+        },
+        {
+          "node": "U02",
+          "arrival_time": "08:50",
+          "arrival_minutes": 529.55
+        },
+        {
+          "node": "U15",
+          "arrival_time": "09:18",
+          "arrival_minutes": 558.15
+        },
+        {
+          "node": "U03",
+          "arrival_time": "09:33",
+          "arrival_minutes": 572.65
+        },
+        {
+          "node": "U08",
+          "arrival_time": "09:57",
+          "arrival_minutes": 597.4
+        },
+        {
+          "node": "D02",
+          "arrival_time": "11:48",
+          "arrival_minutes": 708.25
+        }
+      ]
+    }
+  ],
+  "allocations": [
+    {
+      "store_id": "U01",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 15,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U02",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 6,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U03",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 11,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U04",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 14,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U05",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 11,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U06",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 19,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U07",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 12,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U08",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 15,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U09",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 24,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U10",
+      "vehicle_id": "V1",
+      "lot_id": "L00145",
+      "crates": 6,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U11",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 13,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U12",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 7,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U13",
+      "vehicle_id": "V3",
+      "lot_id": "L00145",
+      "crates": 13,
+      "rsl_pred": 6.27
+    },
+    {
+      "store_id": "U13",
+      "vehicle_id": "V3",
+      "lot_id": "L00146",
+      "crates": 1,
+      "rsl_pred": 7.42
+    },
+    {
+      "store_id": "U14",
+      "vehicle_id": "V1",
+      "lot_id": "L00146",
+      "crates": 5,
+      "rsl_pred": 7.42
+    },
+    {
+      "store_id": "U15",
+      "vehicle_id": "V3",
+      "lot_id": "L00146",
+      "crates": 14,
+      "rsl_pred": 7.42
+    },
+    {
+      "store_id": "D01",
+      "vehicle_id": "V1",
+      "lot_id": "L00146",
+      "crates": 7,
+      "rsl_pred": 7.42
+    },
+    {
+      "store_id": "D02",
+      "vehicle_id": "V3",
+      "lot_id": "L00146",
+      "crates": 11,
+      "rsl_pred": 7.42
+    },
+    {
+      "store_id": "D03",
+      "vehicle_id": "V1",
+      "lot_id": "L00146",
+      "crates": 26,
+      "rsl_pred": 7.42
+    },
+    {
+      "store_id": "D04",
+      "vehicle_id": "V1",
+      "lot_id": "L00146",
+      "crates": 2,
+      "rsl_pred": 7.42
+    },
+    {
+      "store_id": "D05",
+      "vehicle_id": "V1",
+      "lot_id": "L00146",
+      "crates": 31,
+      "rsl_pred": 7.42
+    }
+  ],
+  "benchmark_comparison": {
+    "exact_status": "NOT_SOLVED",
+    "exact_objective": null,
+    "exact_time_sec": 8.718098,
+    "heuristic_objective": 11562.88,
+    "heuristic_time_sec": 0.005
+  }
+}

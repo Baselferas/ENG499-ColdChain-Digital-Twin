@@ -1,0 +1,98 @@
+{
+  "instance_id": "2025-08-11_small",
+  "date": "2025-08-11",
+  "selected_method": "EXACT_CBC",
+  "status": "OPTIMAL",
+  "objective_value": 2676.3,
+  "solve_time_sec": 0.664366,
+  "vehicles_used": 1,
+  "routes": [
+    {
+      "vehicle_id": "V3",
+      "route": "DEPOT -> U06(06:00) -> U05(06:19) -> U01(07:04) -> U02(08:49) -> U03(09:20) -> U04(10:00) -> DEPOT",
+      "stops": [
+        {
+          "node": "U06",
+          "arrival_time": "06:00",
+          "arrival_minutes": 360.0
+        },
+        {
+          "node": "U05",
+          "arrival_time": "06:19",
+          "arrival_minutes": 379.4
+        },
+        {
+          "node": "U01",
+          "arrival_time": "07:04",
+          "arrival_minutes": 424.25
+        },
+        {
+          "node": "U02",
+          "arrival_time": "08:49",
+          "arrival_minutes": 529.0
+        },
+        {
+          "node": "U03",
+          "arrival_time": "09:20",
+          "arrival_minutes": 559.55
+        },
+        {
+          "node": "U04",
+          "arrival_time": "10:00",
+          "arrival_minutes": 600.0
+        }
+      ]
+    }
+  ],
+  "allocations": [
+    {
+      "store_id": "U01",
+      "vehicle_id": "V3",
+      "lot_id": "L00161",
+      "crates": 9,
+      "rsl_pred": 6.52
+    },
+    {
+      "store_id": "U02",
+      "vehicle_id": "V3",
+      "lot_id": "L00161",
+      "crates": 9,
+      "rsl_pred": 6.52
+    },
+    {
+      "store_id": "U03",
+      "vehicle_id": "V3",
+      "lot_id": "L00161",
+      "crates": 17,
+      "rsl_pred": 6.52
+    },
+    {
+      "store_id": "U04",
+      "vehicle_id": "V3",
+      "lot_id": "L00161",
+      "crates": 11,
+      "rsl_pred": 6.52
+    },
+    {
+      "store_id": "U05",
+      "vehicle_id": "V3",
+      "lot_id": "L00161",
+      "crates": 11,
+      "rsl_pred": 6.52
+    },
+    {
+      "store_id": "U06",
+      "vehicle_id": "V3",
+      "lot_id": "L00161",
+      "crates": 22,
+      "rsl_pred": 6.52
+    }
+  ],
+  "benchmark_comparison": {
+    "exact_status": "OPTIMAL",
+    "exact_objective": 2676.3,
+    "exact_time_sec": 0.664366,
+    "heuristic_objective": 2679.24,
+    "heuristic_time_sec": 0.0
+  }
+}

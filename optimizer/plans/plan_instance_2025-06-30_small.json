@@ -1,0 +1,105 @@
+{
+  "instance_id": "2025-06-30_small",
+  "date": "2025-06-30",
+  "selected_method": "EXACT_CBC",
+  "status": "OPTIMAL",
+  "objective_value": 2687.97,
+  "solve_time_sec": 0.678462,
+  "vehicles_used": 1,
+  "routes": [
+    {
+      "vehicle_id": "V2",
+      "route": "DEPOT -> U04(06:00) -> U03(06:41) -> U02(07:13) -> U01(08:56) -> U05(09:39) -> U06(10:00) -> DEPOT",
+      "stops": [
+        {
+          "node": "U04",
+          "arrival_time": "06:00",
+          "arrival_minutes": 360.0
+        },
+        {
+          "node": "U03",
+          "arrival_time": "06:41",
+          "arrival_minutes": 400.8
+        },
+        {
+          "node": "U02",
+          "arrival_time": "07:13",
+          "arrival_minutes": 433.45
+        },
+        {
+          "node": "U01",
+          "arrival_time": "08:56",
+          "arrival_minutes": 536.1
+        },
+        {
+          "node": "U05",
+          "arrival_time": "09:39",
+          "arrival_minutes": 579.2
+        },
+        {
+          "node": "U06",
+          "arrival_time": "10:00",
+          "arrival_minutes": 600.0
+        }
+      ]
+    }
+  ],
+  "allocations": [
+    {
+      "store_id": "U01",
+      "vehicle_id": "V2",
+      "lot_id": "L00113",
+      "crates": 6,
+      "rsl_pred": 5.89
+    },
+    {
+      "store_id": "U02",
+      "vehicle_id": "V2",
+      "lot_id": "L00113",
+      "crates": 9,
+      "rsl_pred": 5.89
+    },
+    {
+      "store_id": "U03",
+      "vehicle_id": "V2",
+      "lot_id": "L00113",
+      "crates": 15,
+      "rsl_pred": 5.89
+    },
+    {
+      "store_id": "U04",
+      "vehicle_id": "V2",
+      "lot_id": "L00113",
+      "crates": 16,
+      "rsl_pred": 5.89
+    },
+    {
+      "store_id": "U04",
+      "vehicle_id": "V2",
+      "lot_id": "L00114",
+      "crates": 2,
+      "rsl_pred": 7.16
+    },
+    {
+      "store_id": "U05",
+      "vehicle_id": "V2",
+      "lot_id": "L00113",
+      "crates": 26,
+      "rsl_pred": 5.89
+    },
+    {
+      "store_id": "U06",
+      "vehicle_id": "V2",
+      "lot_id": "L00113",
+      "crates": 15,
+      "rsl_pred": 5.89
+    }
+  ],
+  "benchmark_comparison": {
+    "exact_status": "OPTIMAL",
+    "exact_objective": 2687.97,
+    "exact_time_sec": 0.678462,
+    "heuristic_objective": 2690.91,
+    "heuristic_time_sec": 0.0
+  }
+}
