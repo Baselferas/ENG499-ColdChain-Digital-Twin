@@ -4,8 +4,10 @@ pandas>=2.0
 numpy>=1.26
 sqlalchemy>=2.0        # only needed for SENSOR_SOURCE=postgres
 psycopg2-binary>=2.9   # only needed for SENSOR_SOURCE=postgres
-paho-mqtt>=1.6         # only needed for MQTT_ENABLED=1
+paho-mqtt>=1.6         # needed for MQTT_ENABLED=1 and demo_publisher
 # dashboard
 streamlit>=1.40
 plotly>=5.20
 requests>=2.31
+scikit-learn>=1.4      # CSE-2's RSL model (rsl_gb_artifact.joblib)
+joblib>=1.3

@@ -6,6 +6,8 @@ Main entry points (used by backend/main.py):
     get_journey(store, su_id)       -> stages, events, outcome   (where it was and when)
     get_temperature(store, su_id)   -> temperature history of the monitored stages
     get_state(store, su_id, as_of)  -> location, last temperature, RSL and alerts at time `as_of`
+    data_clock(store)               -> replay range / live clock / default time
+    depot_stock(store, as_of)       -> lots in the depot cold room with their (live) RSL
 
 `as_of` makes the twin replayable: the data is a simulation, so "now" is a point on the SU's journey.
 Default = end of the journey (final state).
@@ -18,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 from . import config as cfg
+from . import mqtt_live
 from . import rsl as rsl_mod
 from .data_store import DataStore
 
@@ -346,3 +349,122 @@ def latest_by_sensor(store: DataStore) -> list[dict]:
             out.append({"asset_id": asset, "sensor_id": str(sid), "timestamp": r["timestamp"].isoformat(),
                         "temperature_c": round(float(r["temperature_c"]), 2), "source": "database"})
     return out
+
+
+# --------------------------------------------------------------------------------------
+# clock + depot stock  (Weeks 5-6)
+# --------------------------------------------------------------------------------------
+def data_clock(store: DataStore) -> dict:
+    """Replay range of the simulation, the live clock of the MQTT stream and the default time."""
+    prod = store.ev.loc[store.ev["event"] == "produced_into_cold_room", "timestamp"]
+    lo, hi = prod.min(), store.ev["timestamp"].max()
+    live = mqtt_live.clock()
+    if cfg.DEMO_CLOCK:
+        default, src = pd.Timestamp(cfg.DEMO_CLOCK), "DEMO_CLOCK"
+    elif live is not None:
+        default, src = live, "mqtt live clock"
+    else:
+        default, src = cfg.WARMUP_END + pd.Timedelta(days=1, hours=12), "first day after warm-up, 12:00"
+    default = min(max(default, lo), hi)
+    return {"min": _py(lo), "max": _py(hi), "live_clock": _py(live), "default": _py(default),
+            "default_source": src, "mqtt": mqtt_live.STATUS}
+
+
+_STOCK: dict = {}
+
+
+def _stock_tables(store: DataStore):
+    k = id(store)
+    if k not in _STOCK:
+        ev = store.ev
+        crates = store.su.set_index("su_id")["crates"]
+        prod = ev[(ev["event"] == "produced_into_cold_room") & ev["su_id"].isna()]
+        prod = prod.groupby("lot_id").agg(produced_at=("timestamp", "min"), qty=("qty", "sum"))
+        su_sum = store.su.groupby("lot_id")["crates"].sum()
+        prod["qty"] = prod["qty"].where(prod["qty"] > 0, su_sum.reindex(prod.index))
+        pick = ev[(ev["event"] == "picked_to_dock") & ev["su_id"].notna()][["timestamp", "lot_id", "su_id", "qty"]].copy()
+        pick["qty"] = pick["qty"].fillna(pick["su_id"].map(crates)).fillna(0)
+        exp = pd.to_datetime(store.lots.set_index("lot_id")["label_expiry_date"], errors="coerce")
+        _STOCK[k] = (prod, pick, exp[~exp.index.duplicated(keep="first")])
+    return _STOCK[k]
+
+
+def _depot_readings(store: DataStore, t0, t1) -> pd.Series:
+    """Depot cold-room temperature per time step (database + live MQTT buffer, highest sensor if several)."""
+    r = store.slice_sensor(cfg.DEPOT_ASSET, t0, t1)
+    live = mqtt_live.live_slice(cfg.DEPOT_ASSET, t0, t1)
+    if not live.empty:
+        r = pd.concat([r, live]).drop_duplicates(subset=["sensor_id", "timestamp"], keep="first")
+    if r.empty:
+        return pd.Series(dtype=float)
+    return r.groupby("timestamp")["temperature_c"].max().sort_index()
+
+
+def lot_features(lot_id: str, produced_at, t, label_expiry, temps: pd.Series) -> dict:
+    """Exposure of a lot since production -> feature dict for rsl.predict_lot (also a clean interface for CSE-2)."""
+    step_h = cfg.READING_STEP_MIN / 60
+    elapsed_h = max((t - produced_at).total_seconds() / 3600, 0.0)
+    T = temps.to_numpy(float)
+    covered_h = len(T) * step_h
+    missing_h = max(elapsed_h - covered_h, 0.0)
+    equiv_h = float((cfg.RSL_Q10 ** ((T - cfg.TEMP_SAFE_C) / 10)).sum() * step_h) + missing_h   # gaps counted as 4 C
+    label_left = np.nan if pd.isna(label_expiry) else (label_expiry - t).total_seconds() / 86400
+    return {
+        "lot_id": lot_id, "checkpoint": "depot_live", "elapsed_days": elapsed_h / 24, "label_days_left": label_left,
+        "equiv_age_at_4c_days": equiv_h / 24,
+        "mean_temp_c": float(T.mean()) if len(T) else None, "max_temp_c": float(T.max()) if len(T) else None,
+        "meas_dh_above_4": float(np.clip(T - 4, 0, None).sum() * step_h),
+        "meas_dh_above_8": float(np.clip(T - 8, 0, None).sum() * step_h),
+        "hours_above_8": float((T > cfg.TEMP_ALERT_C).sum() * step_h),
+        "n_readings": int(len(T)), "missing_hours": missing_h,
+    }
+
+
+def depot_stock(store: DataStore, as_of=None) -> dict:
+    """Lots in the depot cold room at `as_of` (produced, not yet fully picked) with remaining shelf life."""
+    clk = data_clock(store)
+    t = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp(clk["default"])
+    prod, pick, exp = _stock_tables(store)
+    picked = pick[pick["timestamp"] <= t].groupby("lot_id")["qty"].sum()
+    cands = []
+    for lot_id, r in prod[prod["produced_at"] <= t].iterrows():
+        qty_in = float(r["qty"] - picked.get(lot_id, 0.0)) if pd.notna(r["qty"]) else np.nan
+        if pd.notna(qty_in) and qty_in <= 0:
+            continue
+        label_expiry = exp.get(lot_id, pd.NaT)
+        if pd.notna(label_expiry) and label_expiry < t.normalize():     # past the label date
+            continue
+        f = lot_features(lot_id, r["produced_at"], t, label_expiry, _depot_readings(store, r["produced_at"], t))
+        cands.append((lot_id, r, qty_in, label_expiry, f))
+    preds = rsl_mod.predict_lots([c[4] for c in cands])          # one batch call to CSE-2's model
+    rows = []
+    for (lot_id, r, qty_in, label_expiry, f), out in zip(cands, preds):
+        pred = out["predicted_days"]
+        status = "critical" if (pred is not None and pred < cfg.MIN_RSL_DELIVERY) else (
+            "warning" if f["hours_above_8"] > 0 else "ok")
+        rows.append({
+            "lot_id": lot_id, "produced_at": _py(r["produced_at"]), "hours_in_depot": round(f["elapsed_days"] * 24, 1),
+            "crates_in_stock": None if pd.isna(qty_in) else qty_in, "crates_produced": _py(r["qty"]),
+            "label_expiry_date": None if pd.isna(label_expiry) else str(label_expiry)[:10],
+            "label_days_left": None if np.isnan(f["label_days_left"]) else round(f["label_days_left"], 2),
+            "rsl_days": None if pred is None else round(pred, 2),
+            "uncertainty_days": None if out["uncertainty_days"] is None else round(out["uncertainty_days"], 2),
+            "rsl_lower_days": None if out.get("lower_days") is None else round(out["lower_days"], 2),
+            "rsl_upper_days": None if out.get("upper_days") is None else round(out["upper_days"], 2),
+            "rsl_source": out["source"],
+            "mean_temp_c": None if f["mean_temp_c"] is None else round(f["mean_temp_c"], 2),
+            "max_temp_c": None if f["max_temp_c"] is None else round(f["max_temp_c"], 2),
+            "hours_above_8": round(f["hours_above_8"], 2), "status": status,
+        })
+    rows.sort(key=lambda x: (x["rsl_days"] is None, x["rsl_days"] if x["rsl_days"] is not None else 0))   # oldest first
+    rsl_vals = [x["rsl_days"] for x in rows if x["rsl_days"] is not None]
+    return {
+        "as_of": t.isoformat(), "clock_source": "explicit" if as_of is not None else clk["default_source"],
+        "min_rsl_days": cfg.MIN_RSL_DELIVERY,
+        "totals": {"lots": len(rows), "crates": float(sum(x["crates_in_stock"] or 0 for x in rows)),
+                   "critical": sum(x["status"] == "critical" for x in rows),
+                   "warning": sum(x["status"] == "warning" for x in rows),
+                   "min_rsl_days": min(rsl_vals) if rsl_vals else None,
+                   "mean_rsl_days": round(sum(rsl_vals) / len(rsl_vals), 2) if rsl_vals else None},
+        "lots": rows,
+    }

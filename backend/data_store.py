@@ -3,22 +3,25 @@ Data access layer of the digital twin (CSE-3).
 
 Loads, once at start-up:
   * traceability / ML / master tables   (lots, shipment units, events, rsl_training_table, sites)
-  * sensor readings                      (CSV written by CSE-1, or the PostgreSQL table CSE-1 fills)
+  * sensor readings from  PostgreSQL/TimescaleDB (SENSOR_SOURCE=postgres)  or the local CSV (SENSOR_SOURCE=csv)
 
-Sensor readings always go through the SAME agreed data rules as the Week-2 pipeline
-(backend/prepare_sensor_data.py):
+FALLBACK: if PostgreSQL cannot be reached (VPN/campus network down, wrong password, table missing ...) and
+SENSOR_FALLBACK_CSV=1, the twin logs the reason and continues with the local CSV. /health shows which source is
+really in use (`sensor_source`) and why (`fallback_reason`).
+
+TIME ZONE: everything is Turkey local time (Europe/Istanbul, +03:00). Timestamps from the database are converted
+to Europe/Istanbul and then made naive, so the rest of the code can compare them with the (naive local) event tables.
+
+Sensor readings always go through the SAME agreed data rules as the Week-2 pipeline (prepare_sensor_data.py):
   Rule 1  vehicle sensors: only on_board == True
   Rule 2  rows with empty temperature are dropped
-  Rule 3  TS-U07 warm drift (from 1 June) is estimated and subtracted  (original value is never overwritten
-          in the source - the corrected value is only used inside the twin)
-So the dashboard looks identical whether the readings come from the CSV or from the database.
-
-If CSE-1 chooses InfluxDB instead of PostgreSQL, only `_load_sensors_from_influx()` has to be written
-(return the same 5 columns as `_load_sensors_from_postgres()`); nothing else changes.
+  Rule 3  TS-U07 warm drift (from 1 June) is estimated and subtracted
+DB column mapping (table sensor_readings):  ts -> timestamp, temperature_c -> clean_c, asset_id, sensor_id, on_board.
 """
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,11 +38,22 @@ log = logging.getLogger("twin.data")
 # small helpers
 # --------------------------------------------------------------------------------------
 def to_naive(series: pd.Series) -> pd.Series:
-    """Parse to datetime and drop the timezone (the whole project uses Turkey local time, UTC+03:00)."""
-    s = pd.to_datetime(series, errors="coerce")
+    """Parse to datetime, convert to Turkey local time (Europe/Istanbul) and drop the tz info."""
+    try:
+        s = pd.to_datetime(series, errors="coerce")
+    except (ValueError, TypeError):
+        s = pd.to_datetime(series, errors="coerce", utc=True)
+    if s.dtype == object:                                   # mixed offsets
+        s = pd.to_datetime(series, errors="coerce", utc=True)
     if getattr(s.dt, "tz", None) is not None:
-        s = s.dt.tz_localize(None)
+        s = s.dt.tz_convert(cfg.TIMEZONE).dt.tz_localize(None)
     return s
+
+
+def _ident(name: str) -> str:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        raise ValueError(f"Unsafe SQL identifier: {name!r}")
+    return name
 
 
 # --------------------------------------------------------------------------------------
@@ -51,7 +65,9 @@ def _find_sensor_csv() -> Path:
         if p.exists():
             return p
         raise FileNotFoundError(f"SENSOR_CSV not found: {p}")
-    bases = [cfg.DATA_DIR, cfg.DATA_DIR / "iot", cfg.REPO_ROOT, cfg.REPO_ROOT / "data", Path.cwd()]
+    bases = [cfg.DATA_DIR, cfg.DATA_DIR / "iot", cfg.DATA_DIR / "output_clean", cfg.REPO_ROOT, cfg.REPO_ROOT / "data",
+             cfg.REPO_ROOT / "iot" / "output_clean", cfg.REPO_ROOT / "iot" / "week5-6" / "cse1_iot" / "output_clean",
+             Path.cwd()]
     for base in bases:
         for name in prep.DEFAULT_INPUTS:
             if (base / name).exists():
@@ -63,8 +79,7 @@ def _find_sensor_csv() -> Path:
 
 
 def _read_sensor_csv(path: Path) -> pd.DataFrame:
-    """Same as prepare_sensor_data.load_raw, but detects gzip by the file CONTENT, not by the extension
-    (a file called .csv may in fact be gzip-compressed)."""
+    """Same as prepare_sensor_data.load_raw, but detects gzip by the file CONTENT, not by the extension."""
     with open(path, "rb") as fh:
         compression = "gzip" if fh.read(2) == b"\x1f\x8b" else "infer"
     df = pd.read_csv(
@@ -73,6 +88,8 @@ def _read_sensor_csv(path: Path) -> pd.DataFrame:
         parse_dates=["timestamp"],
         compression=compression,
     )
+    if "clean_c" not in df.columns and "temperature_c" in df.columns:      # CSE-1's newer cleaned file
+        df = df.rename(columns={"temperature_c": "clean_c"})
     df["sensor_id"] = df["sensor_id"].astype(str)
     df["on_board"] = df["on_board"].map({"True": True, "False": False}).astype("boolean")
     return df.sort_values(["sensor_id", "timestamp"]).reset_index(drop=True)
@@ -94,22 +111,53 @@ def _load_sensors_from_csv() -> pd.DataFrame:
     return df[["timestamp", "sensor_id", "asset_id", "clean_c", "on_board"]]
 
 
-def _load_sensors_from_postgres() -> pd.DataFrame:
-    """Reads the table that CSE-1's loader fills (columns follow the agreed MQTT message)."""
+def pg_engine():
+    """SQLAlchemy engine for the university TimescaleDB server (session time zone = Europe/Istanbul)."""
     from sqlalchemy import create_engine
+    from sqlalchemy.engine import URL
 
-    log.info("Reading sensor readings from PostgreSQL table %s", cfg.PG_TABLE)
-    engine = create_engine(cfg.PG_DSN)
-    sql = (
-        f'SELECT "timestamp", sensor_id, asset_id, {cfg.PG_TEMP_COL} AS clean_c, on_board '
-        f"FROM {cfg.PG_TABLE} ORDER BY sensor_id, \"timestamp\""
-    )
-    df = pd.read_sql(sql, engine)
-    df["timestamp"] = to_naive(df["timestamp"])
+    connect_args = {"connect_timeout": cfg.PG_CONNECT_TIMEOUT, "options": f"-c timezone={cfg.TIMEZONE}"}
+    if cfg.PG_DSN:
+        return create_engine(cfg.PG_DSN, connect_args=connect_args, pool_pre_ping=True)
+    if not cfg.PG_PASSWORD or cfg.PG_PASSWORD == "CHANGE_ME":
+        raise RuntimeError("PG_PASSWORD is not set (put it in .env or the environment) - skipping PostgreSQL.")
+    url = URL.create("postgresql+psycopg2", username=cfg.PG_USER, password=cfg.PG_PASSWORD,
+                     host=cfg.PG_HOST, port=cfg.PG_PORT, database=cfg.PG_DB)
+    return create_engine(url, connect_args=connect_args, pool_pre_ping=True)
+
+
+def _load_sensors_from_postgres() -> pd.DataFrame:
+    """Reads CSE-1's table `sensor_readings` (ts, sensor_id, asset_id, placement, temperature_c, ... on_board)."""
+    from sqlalchemy import text
+
+    ts, temp = _ident(cfg.PG_TS_COL), _ident(cfg.PG_TEMP_COL)
+    table = f"{_ident(cfg.PG_SCHEMA)}.{_ident(cfg.PG_TABLE)}"
+    where, params = "", {}
+    if cfg.PG_SINCE:
+        where, params = f'WHERE "{ts}" >= :since', {"since": cfg.PG_SINCE}
+    sql = text(f'SELECT "{ts}" AS "timestamp", sensor_id, asset_id, "{temp}" AS clean_c, on_board '
+               f"FROM {table} {where}")
+
+    log.info("Reading sensor readings from PostgreSQL %s:%s/%s  table %s", cfg.PG_HOST, cfg.PG_PORT, cfg.PG_DB, table)
+    engine = pg_engine()
+    parts, n = [], 0
+    try:
+        with engine.connect().execution_options(stream_results=True) as conn:
+            for chunk in pd.read_sql(sql, conn, params=params, chunksize=cfg.PG_CHUNK):
+                chunk["timestamp"] = to_naive(chunk["timestamp"])
+                parts.append(chunk)
+                n += len(chunk)
+                log.info("  ... %s rows", f"{n:,}")
+    finally:
+        engine.dispose()
+    if not parts:
+        raise RuntimeError(f"Table {table} returned no rows.")
+    df = pd.concat(parts, ignore_index=True)
     df["sensor_id"] = df["sensor_id"].astype(str)
     df["asset_id"] = df["asset_id"].astype(str)
+    df["clean_c"] = pd.to_numeric(df["clean_c"], errors="coerce").astype(float)
     df["on_board"] = df["on_board"].map(lambda v: None if v is None or pd.isna(v) else bool(v)).astype("boolean")
-    return df
+    return df.sort_values(["sensor_id", "timestamp"]).reset_index(drop=True)
 
 
 def _load_sensors_from_influx() -> pd.DataFrame:  # pragma: no cover - only if CSE-1 picks InfluxDB
@@ -131,6 +179,9 @@ class DataStore:
     prep_report: dict = field(default_factory=dict)
     sensor_source: str = ""
     n_readings: int = 0
+    fallback_reason: str = ""
+    t_min: pd.Timestamp | None = None
+    t_max: pd.Timestamp | None = None
 
     # ----------------------------------------------------------------------------------
     @classmethod
@@ -140,12 +191,21 @@ class DataStore:
 
         lots, su, ev, ml, sites = cls._load_tables()
 
-        if cfg.SENSOR_SOURCE == "postgres":
-            raw = _load_sensors_from_postgres()
-        elif cfg.SENSOR_SOURCE == "influx":
-            raw = _load_sensors_from_influx()
-        else:
+        used, reason = cfg.SENSOR_SOURCE, ""
+        try:
+            if cfg.SENSOR_SOURCE == "postgres":
+                raw = _load_sensors_from_postgres()
+            elif cfg.SENSOR_SOURCE == "influx":
+                raw = _load_sensors_from_influx()
+            else:
+                raw = _load_sensors_from_csv()
+        except Exception as exc:  # noqa: BLE001 - any DB / driver / network problem
+            if cfg.SENSOR_SOURCE == "csv" or not cfg.SENSOR_FALLBACK_CSV:
+                raise
+            reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200] if str(exc) else ''}"
+            log.error("Sensor source '%s' failed (%s) -> falling back to the local CSV.", cfg.SENSOR_SOURCE, reason)
             raw = _load_sensors_from_csv()
+            used = "csv (fallback)"
 
         report: dict = {}
         df = prep.apply_basic_filters(raw, report)          # rules 1 + 2
@@ -156,10 +216,11 @@ class DataStore:
             str(a): g[["timestamp", "sensor_id", "temperature_c"]].reset_index(drop=True)
             for a, g in df.groupby("asset_id")
         }
-        log.info("Sensor readings ready: %s rows, %s assets", f"{len(df):,}", len(sensors))
+        log.info("Sensor readings ready (%s): %s rows, %s assets", used, f"{len(df):,}", len(sensors))
 
         index = cls._build_index(su, ev, ml, sites)
-        return cls(lots, su, ev, ml, sites, sensors, index, report, cfg.SENSOR_SOURCE, len(df))
+        return cls(lots, su, ev, ml, sites, sensors, index, report, used, len(df), reason,
+                   df["timestamp"].min(), df["timestamp"].max())
 
     # ----------------------------------------------------------------------------------
     @staticmethod
@@ -211,7 +272,7 @@ class DataStore:
         """Readings of one asset in [t0, t1]."""
         g = self.sensors.get(str(asset))
         if g is None:
-            return pd.DataFrame()
+            return pd.DataFrame(columns=["timestamp", "sensor_id", "temperature_c"])
         lo = g["timestamp"].searchsorted(pd.Timestamp(t0), side="left")
         hi = g["timestamp"].searchsorted(pd.Timestamp(t1), side="right")
         return g.iloc[lo:hi].copy()
