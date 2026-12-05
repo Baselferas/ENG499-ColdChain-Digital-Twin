@@ -60,7 +60,7 @@ Windows: double-click `baslat.bat`. Live demo with CSE-1's stream: broker → `p
 | :--- | :--- | :--- |
 | **CSE-1** | IoT Simulation & Data Lead | *(name)* |
 | **CSE-2** | RSL Modeling Lead | *(name)* |
-| **CSE-3** | Digital Twin & Integration Lead | Baselferas (GitHub) |
+| **CSE-3** | Digital Twin & Integration Lead | Basil Elcabiri |
 | **IE-1** | Cold Chain Process & Data Lead | *(name)* |
 | **IE-2** | Optimization Modeling Lead | *(name)* |
 | **IE-3** | Evaluation & Coordination Lead | Murat Meriç Kocamaz |
