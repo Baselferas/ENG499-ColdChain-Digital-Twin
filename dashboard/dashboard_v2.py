@@ -1,10 +1,15 @@
-"""
-ENG499 Cold-Chain Digital Twin - Dashboard v1 (Part B, CSE-3)
+﻿"""
+ENG499 Cold-Chain Digital Twin - Dashboard v2 (final, CSE-3)
 =============================================================
 Extends the Week-2 screen into a first dashboard that talks to the backend API (backend/main.py):
   * Overview            list of shipment units (SUs) with alert flags, alert counts per store
   * Shipment unit       current state at a selectable time (replay): location, last temperature, RSL,
                         alerts, temperature history, journey timeline, RSL checkpoints, event log
+  * Depot stock         lots in the depot cold room with remaining shelf life (RSL), replay or live clock
+  * Alerts              CSE-1 incidents (MQTT + incident_events.csv) with status: open = ACTIVE, closed, superseded (hidden by default)
+  * Distribution plan   IE-2 plan: which lot goes to which store on which route (+ RSL / time-window checks)
+  * Live stream         MQTT + replay status (state, cycle, speed, simulated time), live temperature chart, active alerts,
+                        depot RSL updating as readings arrive; everything starts clean when CSE-1's replay loop starts a new cycle
 
 Start the backend first (repository root):
     python -m uvicorn backend.main:app --port 8000
@@ -116,7 +121,7 @@ def temperature_figure(temp: dict, journey: dict, as_of: pd.Timestamp) -> go.Fig
 
 def gantt_figure(journey: dict, as_of: pd.Timestamp) -> go.Figure:
     d = pd.DataFrame(journey["stages"])
-    d["start"], d["end"] = pd.to_datetime(d["start"]), pd.to_datetime(d["end"])
+    d["start"], d["end"] = pd.to_datetime(d["start"], format="mixed", errors="coerce"), pd.to_datetime(d["end"], format="mixed", errors="coerce")
     fig = px.timeline(d, x_start="start", x_end="end", y="stage", color="coverage",
                       color_discrete_map=COVERAGE_COLORS, text="duration",
                       category_orders={"stage": list(d["stage"])})
@@ -134,6 +139,13 @@ def rsl_figure(rsl: dict) -> go.Figure:
                              line=dict(color="#c62828", width=3)))
     fig.add_trace(go.Scatter(x=d["checkpoint"], y=d["label_days_left"], mode="lines+markers",
                              name="Label days left", line=dict(color="#1f77b4", dash="dash")))
+    if d["lower_days"].notna().any():                                  # P10-P90 band (CSE-2 model)
+        fig.add_trace(go.Scatter(x=list(d["checkpoint"]) + list(d["checkpoint"])[::-1],
+                                 y=list(d["upper_days"]) + list(d["lower_days"])[::-1], fill="toself",
+                                 fillcolor="rgba(198,40,40,0.15)", line=dict(width=0), name="P10-P90", hoverinfo="skip"))
+    if d["reference_days"].notna().any() and d["lower_days"].notna().any():
+        fig.add_trace(go.Scatter(x=d["checkpoint"], y=d["reference_days"], mode="markers", name="reference (sim.)",
+                                 marker=dict(symbol="x", size=9, color="#111")))
     cur = rsl.get("current")
     if cur:
         fig.add_trace(go.Scatter(x=[cur["checkpoint"]], y=[cur["predicted_days"]], mode="markers", name="valid now",
@@ -150,14 +162,16 @@ def rsl_figure(rsl: dict) -> go.Figure:
 def sidebar():
     with st.sidebar:
         st.title("🥛 Cold-Chain Digital Twin")
-        st.caption("ENG499 · CSE-3 · Dashboard v1")
+        st.caption("ENG499 · CSE-3 · Dashboard v2 (final)")
         try:
             h = get("/health")
             st.success(f"Backend OK · {h['sensor_source']} · {h['sensor_rows']:,} readings", icon="✅")
             mq = h.get("mqtt", {})
             if mq.get("enabled"):
+                rp = mq.get("replay") or {}
                 st.caption(f"MQTT: {'connected' if mq.get('connected') else 'not connected'} · "
-                           f"{mq.get('messages', 0):,} messages")
+                           f"{mq.get('messages', 0):,} messages"
+                           + (f" · replay {rp.get('state')} (cycle {rp.get('cycle')})" if rp.get("received") else ""))
             stores = get("/stores")
         except ApiError as exc:
             st.error(f"{exc}\n\nStart it with:\n`python -m uvicorn backend.main:app --port 8000`")
@@ -279,7 +293,7 @@ def su_tab(su_id: str):
         (st.error if a["level"] == "critical" else st.warning)(
             ("🔴 " if a["level"] == "critical" else "⚠️ ") + a["message"])
     if rs and rs.get("source"):
-        st.caption(f"RSL source: {rs['source']}" + (f" · uncertainty ± {rs['uncertainty_days']:.2f} d" if rs.get("uncertainty_days") else ""))
+        st.caption(f"RSL source: {rs['source']}" + (f" · P10–P90: {rs['lower_days']:.2f}–{rs['upper_days']:.2f} d (± {rs['uncertainty_days']:.2f})" if rs.get("lower_days") is not None else (f" · uncertainty ± {rs['uncertainty_days']:.2f} d" if rs.get("uncertainty_days") else "")))
 
     # ---- journey + temperature -------------------------------------------------------------
     st.header("Where it was and when")
@@ -311,14 +325,369 @@ def su_tab(su_id: str):
         r.dataframe(ev, hide_index=True, width="stretch")
 
 
+# --------------------------------------------------------------------------------------
+# Weeks 5-6 pages: depot stock · alerts (CSE-1) · distribution plan (IE-2) · live stream (CSE-1/CSE-2)
+# --------------------------------------------------------------------------------------
+ALERT_COLORS = {"REFRIGERATION_FAILURE": "#c62828", "CABINET_FAILURE": "#ad1457", "TEMP_ABOVE_8": "#ef6c00",
+                "DOOR_OPEN": "#1f77b4", "PRECOOL_MISSING": "#6a1b9a", "OTHER": "#757575"}
+SEV_ICON = {"critical": "🔴", "warning": "🟠"}
+# alert status (CSE-1): open = rule just met (early warning, still active) · closed = final values · superseded = replaced by a more severe alert
+STATUS_BADGE = {"open": "🔔 ACTIVE", "closed": "✔ closed", "superseded": "↪ superseded"}
+STATUS_PATTERN = {"open": "/", "closed": "", "superseded": "x"}
+
+
+def get_live(path: str, **params):
+    """Uncached call (live page and live depot RSL must not be served from the 60 s cache)."""
+    try:
+        r = requests.get(f"{API}{path}", params={k: v for k, v in params.items() if v is not None}, timeout=30)
+    except requests.RequestException as exc:
+        raise ApiError(f"Cannot reach the backend at {API}") from exc
+    if r.status_code != 200:
+        raise ApiError(f"{r.status_code}: {r.text[:300]}")
+    return r.json()
+
+
+def _stock_table(lots: list[dict]) -> pd.DataFrame:
+    d = pd.DataFrame(lots)
+    for c_ in ("rsl_lower_days", "rsl_upper_days"):
+        if c_ not in d:
+            d[c_] = None
+    return pd.DataFrame({
+        "": d["status"].map(STATUS_ICON), "Lot": d["lot_id"], "Produced": pd.to_datetime(d["produced_at"]).dt.strftime("%d %b %H:%M"),
+        "In depot (h)": d["hours_in_depot"], "Crates in stock": d["crates_in_stock"],
+        "Label expiry": d["label_expiry_date"], "Label days left": d["label_days_left"],
+        "RSL (d)": d["rsl_days"], "± (d)": d["uncertainty_days"], "Mean °C": d["mean_temp_c"], "Max °C": d["max_temp_c"],
+        "P10–P90 (d)": [f"{lo:.1f}–{hi:.1f}" if lo is not None and hi is not None and lo == lo and hi == hi else "" for lo, hi in zip(d["rsl_lower_days"], d["rsl_upper_days"])],
+        "Hours > 8 °C": d["hours_above_8"], "RSL source": d["rsl_source"],
+    })
+
+
+def _stock_figure(lots: list[dict]) -> go.Figure:
+    d = pd.DataFrame(lots)
+    fig = go.Figure(go.Bar(x=d["lot_id"], y=d["rsl_days"], marker_color=[STATUS_COLOR[s] for s in d["status"]],
+                           text=d["rsl_days"].round(1), textposition="outside", name="RSL (days)"))
+    fig.add_trace(go.Scatter(x=d["lot_id"], y=d["label_days_left"], mode="markers", name="Label days left",
+                             marker=dict(symbol="diamond", size=9, color="#1f77b4")))
+    fig.add_hline(y=MIN_RSL_D, line_dash="dot", line_color="#c62828", annotation_text="2-day minimum")
+    if d["rsl_lower_days"].notna().any():
+        fig.update_traces(selector=dict(type="bar"), error_y=dict(
+            type="data", symmetric=False, array=(d["rsl_upper_days"] - d["rsl_days"]).fillna(0),
+            arrayminus=(d["rsl_days"] - d["rsl_lower_days"]).fillna(0), color="#555"))
+    fig.update_layout(height=320, yaxis_title="Days", margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=-0.25))
+    return fig
+
+
+def _stock_metrics(t: dict):
+    c = st.columns(5)
+    c[0].metric("Lots in depot", t["lots"])
+    c[1].metric("Crates in stock", f"{t['crates']:.0f}")
+    c[2].metric("🔴 RSL < 2 d", t["critical"])
+    c[3].metric("🟠 Above 8 °C seen", t["warning"])
+    c[4].metric("Lowest RSL", "n/a" if t["min_rsl_days"] is None else f"{t['min_rsl_days']:.2f} d")
+
+
+def stock_tab():
+    st.header("🏭 Depot stock · remaining shelf life per lot")
+    try:
+        clk = get_live("/clock")
+    except ApiError as exc:
+        st.error(str(exc))
+        return
+    lo, hi = pd.Timestamp(clk["min"]).to_pydatetime(), pd.Timestamp(clk["max"]).to_pydatetime()
+    follow = False
+    if clk.get("live_clock"):
+        follow = st.toggle(f"Follow the live MQTT clock ({fmt_ts(clk['live_clock'])})", value=False, key="stock_follow")
+    if follow:
+        as_of_iso = clk["live_clock"]
+    else:
+        default = min(max(pd.Timestamp(clk["default"]).to_pydatetime(), lo), hi)
+        as_of_iso = pd.Timestamp(st.slider("Time (replay)", min_value=lo, max_value=hi, value=default,
+                                           step=timedelta(minutes=15), format="DD MMM HH:mm", key="stock_t")).isoformat()
+    try:
+        stock = get_live("/depot/stock", as_of=as_of_iso)
+    except ApiError as exc:
+        st.error(str(exc))
+        return
+    st.caption(f"Stock at **{fmt_ts(stock['as_of'], True)}** · temperature from the database"
+               + (" + live MQTT readings" if clk.get("live_clock") else ""))
+    _stock_metrics(stock["totals"])
+    if not stock["lots"]:
+        st.info("No lots in the depot cold room at this time. Move the time slider.")
+        return
+    st.dataframe(_stock_table(stock["lots"]), hide_index=True, width="stretch", height=min(60 + 35 * len(stock["lots"]), 420))
+    st.plotly_chart(_stock_figure(stock["lots"]), width="stretch")
+    st.caption("🔴 RSL below the 2-day minimum · 🟠 depot temperature exceeded 8 °C since production. "
+               "Sorted: lowest RSL first (use these lots first).")
+
+
+def alerts_tab():
+    st.header("🚨 Alerts · CSE-1 incidents")
+    try:
+        sm = get_live("/alerts/summary")
+    except ApiError as exc:
+        st.error(str(exc))
+        return
+    labels = sm["labels"]
+    c = st.columns(5)
+    c[0].metric("Alerts (without superseded)", sm["total"], f"{sm['critical']} critical", delta_color="off")
+    c[1].metric("🔔 Active (open)", sm.get("open", 0))
+    c[2].metric("✔ Closed", sm.get("closed", 0))
+    c[3].metric("↪ Superseded", sm.get("superseded", 0), "hidden by default", delta_color="off")
+    c[4].metric("Live updates (open → closed)", sm.get("live_updates", 0))
+    t = st.columns(5)
+    for col, (k, v) in zip(t, list(sm["by_type"].items())[:5]):
+        col.metric(labels.get(k, k), v)
+    src = ", ".join(f"{k}: {v}" for k, v in sm["by_source"].items()) or "none yet"
+    st.caption(f"Sources → {src}. 'derived' = the twin's own >8 °C rule, used only for types CSE-1 does not deliver "
+               f"({', '.join(labels.get(t_, t_) for t_ in sm['derived_types_active']) or '-'}). "
+               "Superseded alerts (8.5 °C / 120 min replaced by 9.5 °C / 60 min) are not counted twice.")
+
+    f = st.columns([3, 2, 2, 2])
+    types = f[0].multiselect("Type", list(sm["by_type"]), format_func=lambda k: labels.get(k, k), key="al_types")
+    status_sel = f[1].multiselect("Status", list(STATUS_BADGE), default=["open", "closed"], format_func=STATUS_BADGE.get, key="al_status")
+    source = f[2].selectbox("Source", ["all", "mqtt", "file", "derived"], key="al_src")
+    asset = f[3].text_input("Asset (e.g. U07, V1)", key="al_asset")
+    g = st.columns([2, 2, 3])
+    limit = g[0].slider("Show last", 20, 1000, 300, step=20, key="al_lim")
+    show_sup = g[1].checkbox("Show superseded", value=False, key="al_sup", help="Alerts replaced by a more severe one (CSE-1 status 'superseded')")
+    only_active = g[2].checkbox("Only active alerts (open)", value=False, key="al_active")
+    st_param = ["open"] if only_active else list(status_sel)
+    if show_sup and "superseded" not in st_param and not only_active:
+        st_param.append("superseded")
+    try:
+        items = get_live("/alerts", types=",".join(types) or None, asset=asset.strip() or None,
+                         source=None if source == "all" else source, limit=limit,
+                         status=",".join(st_param) if st_param else None)
+    except ApiError as exc:
+        st.error(str(exc))
+        return
+    if not items:
+        st.info("No alerts match. (Live alerts appear as soon as CSE-1's detector publishes them; 'open' = active.)")
+        return
+    d = pd.DataFrame(items)
+    d["status"] = d["status"].fillna("closed")
+    d["start_dt"], d["end_dt"] = pd.to_datetime(d["start"], format="mixed", errors="coerce"), pd.to_datetime(d["end"], format="mixed", errors="coerce")
+    d["end_plot"] = d["end_dt"].fillna(d["start_dt"] + pd.Timedelta(minutes=30))
+    d.loc[d["end_plot"] <= d["start_dt"], "end_plot"] = d["start_dt"] + pd.Timedelta(minutes=30)
+
+    act = d[d["status"] == "open"]
+    if not act.empty:
+        st.markdown(f"**🔔 {len(act)} active alert(s)** · early warning, final values follow when CSE-1 sends 'closed'")
+        for _, a in act.head(6).iterrows():
+            (st.error if a["severity"] == "critical" else st.warning)(
+                f"🔔 **ACTIVE · {a['label']}** · {a['asset_id']} · since {fmt_ts(a['start'])} · {a['duration_min']} min so far"
+                + (f" · peak {a['peak_c']:.1f} °C" if pd.notna(a["peak_c"]) else ""))
+    d["status_label"] = d["status"].map(STATUS_BADGE)
+    fig = px.timeline(d.head(400), x_start="start_dt", x_end="end_plot", y="asset_id", color="type",
+                      pattern_shape="status", pattern_shape_map=STATUS_PATTERN,
+                      color_discrete_map=ALERT_COLORS, hover_data=["label", "status_label", "duration_min", "peak_c", "source"])
+    fig.update_yaxes(title=None)
+    fig.update_layout(height=max(260, 40 * d["asset_id"].nunique() + 120), margin=dict(l=10, r=10, t=20, b=10),
+                      legend_title_text="type / status")
+    st.plotly_chart(fig, width="stretch")
+    st.caption("Hatched = active (open) · plain = closed · crossed = superseded.")
+    end_txt = d["end_dt"].dt.strftime("%d %b %H:%M").fillna("")
+    end_txt = end_txt.where(d["status"] != "open", end_txt + " (so far)")
+    table = pd.DataFrame({
+        "Status": d["status_label"], "": d["severity"].map(SEV_ICON), "Type": d["label"], "Asset": d["asset_id"],
+        "Sensor": d["sensor_id"], "Start": d["start_dt"].dt.strftime("%d %b %H:%M"), "End": end_txt,
+        "Duration (min)": d["duration_min"], "Peak °C": d["peak_c"], "Source": d["source"], "Message": d["message"]})
+    st.dataframe(table.style.apply(
+        lambda r: ["background-color: #fff3e0; color: #111111; font-weight: 600" if r["Status"] == STATUS_BADGE["open"]
+                   else ("color: #888" if r["Status"] == STATUS_BADGE["superseded"] else "") for _ in r], axis=1),
+        hide_index=True, width="stretch", height=380)
+
+
+def plan_tab():
+    st.header("🚚 Distribution plan · IE-2")
+    try:
+        plans = get_live("/plans")
+    except ApiError as exc:
+        st.error(str(exc))
+        return
+    if not plans:
+        st.info("No plan file yet. IE-2 puts CSV/JSON plans into `student_data/plans/` (schema: `backend/plans.py`).")
+        return
+    pid = st.selectbox("Plan", [p["plan_id"] for p in plans],
+                       format_func=lambda i: next(f"{i} · {p.get('method') or 'n/a'} · {p.get('rows', '?')} stops" for p in plans if p["plan_id"] == i))
+    try:
+        plan = get_live(f"/plans/{pid}")
+    except ApiError as exc:
+        st.error(str(exc))
+        return
+    s = plan["summary"]
+    c = st.columns(5)
+    c[0].metric("Routes", s["routes"])
+    c[1].metric("Stores", s["stores"])
+    c[2].metric("Lots", s["lots"])
+    c[3].metric("Crates", "n/a" if s["crates"] is None else f"{s['crates']:.0f}")
+    c[4].metric("RSL < 2 d at delivery", s["below_min_rsl"])
+    mt, bm = plan.get("meta", {}), plan.get("benchmark") or {}
+    if mt.get("objective_value") is not None or bm:
+        bits = [f"method **{plan.get('method')}**", f"status {mt.get('status')}", f"vehicles used {mt.get('vehicles_used')}",
+                f"objective {mt.get('objective_value')}", f"solve time {mt.get('solve_time_sec')} s"]
+        if bm.get("exact_objective") is not None or bm.get("heuristic_objective") is not None:
+            bits.append(f"exact {bm.get('exact_status')}: {bm.get('exact_objective')} ({bm.get('exact_time_sec')} s) vs "
+                        f"heuristic: {bm.get('heuristic_objective')} ({bm.get('heuristic_time_sec')} s)")
+        st.caption("IE-2 · " + " · ".join(bits))
+    if s["below_min_rsl"]:
+        st.error(f"🔴 {s['below_min_rsl']} stop(s) would deliver crates below the {MIN_RSL_D:g}-day minimum RSL.")
+    if s["unknown_lots"]:
+        st.warning(f"{s['unknown_lots']} stop(s) refer to a lot that is not in lots.csv.")
+
+    st.subheader("Routes")
+    r = pd.DataFrame(plan["routes"])
+    r["vehicle_id"] = r["vehicle_id"].fillna("-")
+    r["last_arrival"] = pd.to_datetime(r["last_arrival"], format="mixed", errors="coerce").dt.strftime("%d %b %H:%M").fillna("-")
+    st.dataframe(r.rename(columns={"route_id": "Route", "vehicle_id": "Vehicle", "stops": "Stops", "stores": "Sequence",
+                                   "crates": "Crates", "last_arrival": "Last arrival", "below_min_rsl": "RSL<2d"}),
+                 hide_index=True, width="stretch")
+
+    st.subheader("Which lot → which store")
+    d = pd.DataFrame(plan["rows"])
+    d["planned_arrival_dt"] = pd.to_datetime(d["planned_arrival"], format="mixed", errors="coerce")
+    st.dataframe(pd.DataFrame({
+        "Route": d["route_id"],
+        "Stop": d["stop_seq"].map(lambda v: "-" if pd.isna(v) else int(v)),
+        "Vehicle": d["vehicle_id"].fillna("-"),
+        "Store": d["store_id"],
+        "Lot": d["lot_id"],
+        "Crates": d["crates"],
+        "Arrival": d["planned_arrival_dt"].dt.strftime("%d %b %H:%M").fillna("-"),
+        "RSL at delivery (d)": d["rsl_check_days"],
+        "RSL basis": d["rsl_source"],
+        "⚠️": d["below_min_rsl"].map({True: "🔴 RSL", False: ""}),
+    }), hide_index=True, width="stretch", height=min(60 + 35 * len(d), 420))
+
+    if d["planned_arrival_dt"].notna().any():
+        fig = px.scatter(d.dropna(subset=["planned_arrival_dt"]), x="planned_arrival_dt", y="route_id", color="store_id",
+                         hover_data=["lot_id", "crates", "rsl_check_days"])
+        fig.update_traces(marker=dict(size=13, symbol="diamond"))
+        fig.update_yaxes(title="vehicle / route")
+        fig.update_xaxes(title=None)
+        fig.update_layout(height=max(220, 70 * d["route_id"].nunique() + 120), margin=dict(l=10, r=10, t=20, b=10))
+        st.plotly_chart(fig, width="stretch")
+        st.caption("Planned arrival of each vehicle at its stores.")
+
+def _live_chart(asset: str, cycle) -> go.Figure | None:
+    """Live temperature of one asset from the backend's MQTT buffer (empty right after a replay cycle change)."""
+    ser = get_live("/sensors/series", asset=asset, hours=24)
+    if not ser["series"]:
+        return None
+    d = pd.DataFrame(ser["series"])
+    d["timestamp"] = pd.to_datetime(d["timestamp"], format="mixed", errors="coerce")
+    fig = go.Figure()
+    for sid, g in d.groupby("sensor_id"):
+        fig.add_trace(go.Scatter(x=g["timestamp"], y=g["temperature_c"], mode="lines", name=sid, line=dict(width=2)))
+    fig.add_hline(y=TEMP_SAFE_C, line_dash="dash", line_color="#2e7d32", annotation_text=f"{TEMP_SAFE_C:g} °C safe",
+                  annotation_position="bottom right")
+    fig.add_hline(y=TEMP_LIMIT_C, line_dash="dash", line_color="#c62828", annotation_text=f"{TEMP_LIMIT_C:g} °C alert limit",
+                  annotation_position="top right")
+    fig.update_layout(height=300, hovermode="x unified", margin=dict(l=10, r=10, t=30, b=10), yaxis_title="Temperature (°C)",
+                      legend=dict(orientation="h", y=-0.25), uirevision=f"cycle{cycle}")
+    return fig
+
+
+def _live_body():
+    try:
+        h = get_live("/health")
+        clk = get_live("/clock")
+        mq = h.get("mqtt", {})
+        rp = clk.get("replay") or h.get("replay") or {}
+        c = st.columns(5)
+        c[0].metric("MQTT", "connected" if mq.get("connected") else ("not connected" if mq.get("enabled") else "disabled"), mq.get("host"), delta_color="off")
+        c[1].metric("Telemetry messages", f"{mq.get('messages', 0):,}")
+        c[2].metric("Alert messages", f"{mq.get('alert_messages', 0):,}")
+        c[3].metric("Live clock", fmt_ts(clk.get("live_clock")) if clk.get("live_clock") else "n/a")
+        c[4].metric("Sensor source", h["sensor_source"].split(" ")[0], h.get("fallback_reason") or None, delta_color="off")
+        if not mq.get("enabled"):
+            st.info("Live mode is off. Start the backend with `MQTT_ENABLED=1 MQTT_HOST=<broker>`. The values below come from the database.")
+
+        # ---- replay status (CSE-1: coldchain/system/replay) --------------------------------------------
+        r = st.columns(5)
+        state = rp.get("state")
+        r[0].metric("Replay state", "n/a" if not rp.get("received") else str(state),
+                    "waiting for coldchain/system/replay" if not rp.get("received") else None, delta_color="off")
+        r[1].metric("Replay cycle", "n/a" if rp.get("cycle") is None else rp["cycle"],
+                    f"{rp.get('resets', 0)} reset(s)" if rp.get("received") else None, delta_color="off")
+        r[2].metric("Speed", "n/a" if not rp.get("speed") else f"×{rp['speed']:g}", f"{rp['speed'] / 1440:g} day/min" if rp.get("speed") else None, delta_color="off")
+        r[3].metric("Simulated time", fmt_ts(rp.get("sim_time")) if rp.get("sim_time") else "n/a")
+        r[4].metric("Loop", "n/a" if rp.get("loop") is None else ("on" if rp["loop"] else "off"))
+        if state == "offline":
+            st.warning("CSE-1's replay is offline (last-will message). The values below are the last ones received.")
+
+        # new replay cycle -> everything on this page starts clean (the backend already cleared its buffers)
+        prev = st.session_state.get("live_cycle")
+        cyc = rp.get("cycle")
+        if cyc is not None and prev is not None and cyc != prev:
+            st.toast(f"Replay cycle {cyc} started · live charts and alerts cleared", icon="🔄")
+        if cyc is not None:
+            st.session_state["live_cycle"] = cyc
+
+        latest = get_live("/sensors/latest")
+        stock = get_live("/depot/stock")
+        live_mode = bool(mq.get("enabled"))
+        # live mode: only the alerts of the running stream (history from the files would be hundreds of days older)
+        al = get_live("/alerts", limit=8, status="open,closed", source="mqtt" if live_mode else None)
+        assets = get_live("/sensors/series")["assets"] if mq.get("enabled") else []
+    except ApiError as exc:
+        st.error(str(exc))
+        return
+
+    if assets:
+        st.subheader("Live temperature")
+        pick = st.selectbox("Asset", assets, index=assets.index("DEPOT_COLDROOM") if "DEPOT_COLDROOM" in assets else 0, key="live_asset")
+        fig = _live_chart(pick, cyc)
+        if fig is None:
+            st.caption("No readings yet in this cycle.")
+        else:
+            st.plotly_chart(fig, width="stretch", key=f"live_ts_{cyc}_{pick}")
+            st.caption("Cleared automatically when the replay starts a new cycle.")
+
+    l, r_ = st.columns([3, 2])
+    with l:
+        st.subheader("Latest reading per sensor")
+        if latest:
+            d = pd.DataFrame(latest)
+            d["🔥"] = d["temperature_c"].gt(TEMP_LIMIT_C).map({True: "🔥", False: ""})
+            d["timestamp"] = pd.to_datetime(d["timestamp"], format="mixed", errors="coerce").dt.strftime("%d %b %H:%M")
+            st.dataframe(d[[c_ for c_ in ("🔥", "asset_id", "sensor_id", "placement", "temperature_c", "timestamp", "quality", "source") if c_ in d]],
+                         hide_index=True, width="stretch", height=300)
+    with r_:
+        st.subheader("Newest alerts")
+        for a in al:
+            tag = "🔔 **ACTIVE** · " if a.get("status") == "open" else ""
+            (st.error if a["severity"] == "critical" else st.warning)(
+                f"{tag}{SEV_ICON[a['severity']]} **{a['label']}** · {a['asset_id']} · {fmt_ts(a['start'])}  \n{a['message']}")
+        if not al:
+            st.success("No live alerts in this cycle yet." if live_mode else "No alerts.")
+    st.subheader(f"Depot lots · RSL at {fmt_ts(stock['as_of'])}  ({stock['clock_source']})")
+    _stock_metrics(stock["totals"])
+    if stock["lots"]:
+        st.plotly_chart(_stock_figure(stock["lots"]), width="stretch", key=f"live_rsl_{cyc}_{stock['as_of']}")
+        st.caption(f"RSL source: {stock['lots'][0]['rsl_source']}")
+
+
+def live_tab():
+    st.header("📡 Live stream · sensor → RSL → alerts")
+    auto = st.toggle("Auto-refresh every 5 s", value=True, key="live_auto")
+    st.fragment(run_every=5 if auto else None)(_live_body)()
+
+
+PAGES = {"📋 Overview": None, "🔎 Shipment unit": None, "🏭 Depot stock": stock_tab, "🚨 Alerts": alerts_tab,
+         "🚚 Distribution plan": plan_tab, "📡 Live stream": live_tab}
+
+
 def main():
     units, sel = sidebar()
     st.title("Digital Twin · Cold-Chain Dashboard")
-    t1, t2 = st.tabs(["📋 Overview", "🔎 Shipment unit"])
-    with t1:
+    page = st.radio("Page", list(PAGES), horizontal=True, label_visibility="collapsed")
+    if page == "📋 Overview":
         overview_tab(units)
-    with t2:
+    elif page == "🔎 Shipment unit":
         su_tab(sel)
+    else:
+        PAGES[page]()
 
 
 main()
