@@ -58,7 +58,7 @@ Windows: double-click `baslat.bat`. Live demo with CSE-1's stream: broker → `p
 ## 5. Team and work packages
 | Work package | Role | Student |
 | :--- | :--- | :--- |
-| **CSE-1** | IoT Simulation & Data Lead | *(name)* |
+| **CSE-1** | IoT Simulation & Data Lead | AbdulGhani Sawas |
 | **CSE-2** | RSL Modeling Lead | *(name)* |
 | **CSE-3** | Digital Twin & Integration Lead | Basil Elcabiri |
 | **IE-1** | Cold Chain Process & Data Lead | *(name)* |
