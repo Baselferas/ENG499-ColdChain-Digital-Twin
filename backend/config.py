@@ -24,7 +24,7 @@ Live MQTT (CSE-1)
     MQTT_REWIND_MIN      fallback loop detection: telemetry this many minutes behind the live clock = new cycle (default 120)
 
 RSL (CSE-2)        auto-detects rsl_model/week5-6/predict_rsl.py; RSL_PREDICTOR / RSL_MODEL_DIR to override;
-                   RSL_SHELF_LIFE_DAYS, RSL_Q10 (fallback baseline only)
+                   RSL_SHELF_LIFE_DAYS (fallback baseline only)
 Plans (IE-2)       PLANS_DIR  (default <COLDCHAIN_DATA>/plans)
 Alerts (CSE-1)     ALERTS_DIR (default <COLDCHAIN_DATA>/alerts), ALERTS_DERIVED, ALERT_MIN_MINUTES,
                    ALERTS_RULE_LEVEL=1 also loads detected_incidents.csv next to incident_events.csv (default 0: merged events only)
@@ -94,8 +94,10 @@ MQTT_REWIND_MIN = int(os.environ.get("MQTT_REWIND_MIN", "120"))   # telemetry ol
 RSL_PREDICTOR = os.environ.get("RSL_PREDICTOR", "")                  # "module:function" to override
 RSL_MODEL_DIR = os.environ.get("RSL_MODEL_DIR", "")                  # folder of predict_rsl.py (optional)
 # fallback (kinetic K2-style baseline) calibrated on rsl_training_table.csv:
-RSL_SHELF_LIFE_DAYS = float(os.environ.get("RSL_SHELF_LIFE_DAYS", "8.26"))   # median(target_rsl_days + equiv_age_at_4c_days)
-RSL_Q10 = float(os.environ.get("RSL_Q10", "5.0"))                    # ageing factor per +10 C (fit on the training table)
+RSL_SHELF_LIFE_DAYS = float(os.environ.get("RSL_SHELF_LIFE_DAYS", "8.31"))   # kinetic constant C of CSE-2 (8.3084, fitted on all 217 lots)
+# equiv_age_at_4c_days = time-temperature integral of CSE-1's RRS (Ratkowsky, DATA_DESCRIPTION.md): RRS(T) = ((T - Tmin)/(Tref - Tmin))^2
+RRS_TMIN = -7.8
+RRS_TREF = 4.0
 
 # ----------------------------- alerts / plans ----------------------------------------
 ALERTS_DIR = Path(os.environ.get("ALERTS_DIR", DATA_DIR / "alerts"))

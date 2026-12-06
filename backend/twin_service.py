@@ -400,6 +400,13 @@ def _depot_readings(store: DataStore, t0, t1) -> pd.Series:
     return r.groupby("timestamp")["temperature_c"].max().sort_index()
 
 
+def rrs(temps) -> np.ndarray:
+    """Relative rate of spoilage (Ratkowsky square-root model) - the SAME definition as CSE-1's rsl_training_table:
+    RRS(T) = ((T - Tmin) / (Tref - Tmin))^2, Tmin = -7.8 C, Tref = 4 C  (RRS(4 C) = 1)."""
+    T = np.maximum(np.asarray(temps, float), cfg.RRS_TMIN)
+    return ((T - cfg.RRS_TMIN) / (cfg.RRS_TREF - cfg.RRS_TMIN)) ** 2
+
+
 def lot_features(lot_id: str, produced_at, t, label_expiry, temps: pd.Series) -> dict:
     """Exposure of a lot since production -> feature dict for rsl.predict_lot (also a clean interface for CSE-2)."""
     step_h = cfg.READING_STEP_MIN / 60
@@ -407,7 +414,7 @@ def lot_features(lot_id: str, produced_at, t, label_expiry, temps: pd.Series) ->
     T = temps.to_numpy(float)
     covered_h = len(T) * step_h
     missing_h = max(elapsed_h - covered_h, 0.0)
-    equiv_h = float((cfg.RSL_Q10 ** ((T - cfg.TEMP_SAFE_C) / 10)).sum() * step_h) + missing_h   # gaps counted as 4 C
+    equiv_h = float(rrs(T).sum() * step_h) + missing_h   # gaps counted as 4 C (RRS = 1)
     label_left = np.nan if pd.isna(label_expiry) else (label_expiry - t).total_seconds() / 86400
     return {
         "lot_id": lot_id, "checkpoint": "depot_live", "elapsed_days": elapsed_h / 24, "label_days_left": label_left,
@@ -451,7 +458,7 @@ def depot_stock(store: DataStore, as_of=None) -> dict:
             "uncertainty_days": None if out["uncertainty_days"] is None else round(out["uncertainty_days"], 2),
             "rsl_lower_days": None if out.get("lower_days") is None else round(out["lower_days"], 2),
             "rsl_upper_days": None if out.get("upper_days") is None else round(out["upper_days"], 2),
-            "rsl_source": out["source"],
+            "rsl_source": out["source"], "risk_status": out.get("risk_status"),
             "mean_temp_c": None if f["mean_temp_c"] is None else round(f["mean_temp_c"], 2),
             "max_temp_c": None if f["max_temp_c"] is None else round(f["max_temp_c"], 2),
             "hours_above_8": round(f["hours_above_8"], 2), "status": status,
@@ -464,6 +471,8 @@ def depot_stock(store: DataStore, as_of=None) -> dict:
         "totals": {"lots": len(rows), "crates": float(sum(x["crates_in_stock"] or 0 for x in rows)),
                    "critical": sum(x["status"] == "critical" for x in rows),
                    "warning": sum(x["status"] == "warning" for x in rows),
+                   "risk_critical": sum(x["risk_status"] == "CRITICAL" for x in rows),
+                   "risk_warning": sum(x["risk_status"] == "WARNING" for x in rows),
                    "min_rsl_days": min(rsl_vals) if rsl_vals else None,
                    "mean_rsl_days": round(sum(rsl_vals) / len(rsl_vals), 2) if rsl_vals else None},
         "lots": rows,
