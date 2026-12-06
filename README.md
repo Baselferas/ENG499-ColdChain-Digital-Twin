@@ -61,6 +61,6 @@ Windows: double-click `baslat.bat`. Live demo with CSE-1's stream: broker → `p
 | **CSE-1** | IoT Simulation & Data Lead | AbdulGhani Sawas |
 | **CSE-2** | RSL Modeling Lead | Abdullah Alahmad |
 | **CSE-3** | Digital Twin & Integration Lead | Basil Elcabiri |
-| **IE-1** | Cold Chain Process & Data Lead | *(name)* |
-| **IE-2** | Optimization Modeling Lead | *(name)* |
+| **IE-1** | Cold Chain Process & Data Lead | Ömer Kabacık |
+| **IE-2** | Optimization Modeling Lead | Ahmet Yasin Kaya |
 | **IE-3** | Evaluation & Coordination Lead | Murat Meriç Kocamaz |
