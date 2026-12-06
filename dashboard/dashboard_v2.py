@@ -36,6 +36,7 @@ st.markdown("<style>[data-testid='stAppDeployButton'], .stAppDeployButton {displ
             unsafe_allow_html=True)
 
 STATUS_ICON = {"ok": "🟢", "warning": "🟠", "critical": "🔴"}
+RISK_ICON = {"SAFE": "🟢 SAFE", "WARNING": "🟠 WARNING", "CRITICAL": "🔴 CRITICAL"}   # CSE-2 risk tier on the P10 lower bound
 STATUS_COLOR = {"ok": "#2e7d32", "warning": "#ef6c00", "critical": "#c62828"}
 STAGE_COLORS = {"1 · Depot cold room": "#1f77b4", "3 · Vehicle transit": "#2ca02c",
                 "4 · Unloading at store": "#ff7f0e", "6 · Display cabinet": "#9467bd"}
@@ -121,7 +122,7 @@ def temperature_figure(temp: dict, journey: dict, as_of: pd.Timestamp) -> go.Fig
 
 def gantt_figure(journey: dict, as_of: pd.Timestamp) -> go.Figure:
     d = pd.DataFrame(journey["stages"])
-    d["start"], d["end"] = pd.to_datetime(d["start"], format="mixed", errors="coerce"), pd.to_datetime(d["end"], format="mixed", errors="coerce")
+    d["start"], d["end"] = pd.to_datetime(d["start"]), pd.to_datetime(d["end"])
     fig = px.timeline(d, x_start="start", x_end="end", y="stage", color="coverage",
                       color_discrete_map=COVERAGE_COLORS, text="duration",
                       category_orders={"stage": list(d["stage"])})
@@ -293,7 +294,7 @@ def su_tab(su_id: str):
         (st.error if a["level"] == "critical" else st.warning)(
             ("🔴 " if a["level"] == "critical" else "⚠️ ") + a["message"])
     if rs and rs.get("source"):
-        st.caption(f"RSL source: {rs['source']}" + (f" · P10–P90: {rs['lower_days']:.2f}–{rs['upper_days']:.2f} d (± {rs['uncertainty_days']:.2f})" if rs.get("lower_days") is not None else (f" · uncertainty ± {rs['uncertainty_days']:.2f} d" if rs.get("uncertainty_days") else "")))
+        st.caption(f"RSL source: {rs['source']}" + (f" · risk (P10): {rs['risk_status']}" if rs.get("risk_status") else "") + (f" · P10–P90: {rs['lower_days']:.2f}–{rs['upper_days']:.2f} d (± {rs['uncertainty_days']:.2f})" if rs.get("lower_days") is not None else (f" · uncertainty ± {rs['uncertainty_days']:.2f} d" if rs.get("uncertainty_days") else "")))
 
     # ---- journey + temperature -------------------------------------------------------------
     st.header("Where it was and when")
@@ -358,6 +359,7 @@ def _stock_table(lots: list[dict]) -> pd.DataFrame:
         "Label expiry": d["label_expiry_date"], "Label days left": d["label_days_left"],
         "RSL (d)": d["rsl_days"], "± (d)": d["uncertainty_days"], "Mean °C": d["mean_temp_c"], "Max °C": d["max_temp_c"],
         "P10–P90 (d)": [f"{lo:.1f}–{hi:.1f}" if lo is not None and hi is not None and lo == lo and hi == hi else "" for lo, hi in zip(d["rsl_lower_days"], d["rsl_upper_days"])],
+        "Risk (P10)": d["risk_status"].map(RISK_ICON).fillna("") if "risk_status" in d else "",
         "Hours > 8 °C": d["hours_above_8"], "RSL source": d["rsl_source"],
     })
 
@@ -417,6 +419,7 @@ def stock_tab():
     st.dataframe(_stock_table(stock["lots"]), hide_index=True, width="stretch", height=min(60 + 35 * len(stock["lots"]), 420))
     st.plotly_chart(_stock_figure(stock["lots"]), width="stretch")
     st.caption("🔴 RSL below the 2-day minimum · 🟠 depot temperature exceeded 8 °C since production. "
+               "Risk (P10) = CSE-2 tier on the P10 lower bound: CRITICAL ≤ 1 d, WARNING ≤ 3 d, else SAFE. "
                "Sorted: lowest RSL first (use these lots first).")
 
 
@@ -466,7 +469,7 @@ def alerts_tab():
         return
     d = pd.DataFrame(items)
     d["status"] = d["status"].fillna("closed")
-    d["start_dt"], d["end_dt"] = pd.to_datetime(d["start"], format="mixed", errors="coerce"), pd.to_datetime(d["end"], format="mixed", errors="coerce")
+    d["start_dt"], d["end_dt"] = pd.to_datetime(d["start"]), pd.to_datetime(d["end"])
     d["end_plot"] = d["end_dt"].fillna(d["start_dt"] + pd.Timedelta(minutes=30))
     d.loc[d["end_plot"] <= d["start_dt"], "end_plot"] = d["start_dt"] + pd.Timedelta(minutes=30)
 
@@ -493,7 +496,7 @@ def alerts_tab():
         "Sensor": d["sensor_id"], "Start": d["start_dt"].dt.strftime("%d %b %H:%M"), "End": end_txt,
         "Duration (min)": d["duration_min"], "Peak °C": d["peak_c"], "Source": d["source"], "Message": d["message"]})
     st.dataframe(table.style.apply(
-        lambda r: ["background-color: #fff3e0; color: #111111; font-weight: 600" if r["Status"] == STATUS_BADGE["open"]
+        lambda r: ["background-color: #fff3e0; font-weight: 600" if r["Status"] == STATUS_BADGE["open"]
                    else ("color: #888" if r["Status"] == STATUS_BADGE["superseded"] else "") for _ in r], axis=1),
         hide_index=True, width="stretch", height=380)
 
@@ -575,7 +578,7 @@ def _live_chart(asset: str, cycle) -> go.Figure | None:
     if not ser["series"]:
         return None
     d = pd.DataFrame(ser["series"])
-    d["timestamp"] = pd.to_datetime(d["timestamp"], format="mixed", errors="coerce")
+    d["timestamp"] = pd.to_datetime(d["timestamp"])
     fig = go.Figure()
     for sid, g in d.groupby("sensor_id"):
         fig.add_trace(go.Scatter(x=g["timestamp"], y=g["temperature_c"], mode="lines", name=sid, line=dict(width=2)))
@@ -650,7 +653,7 @@ def _live_body():
         if latest:
             d = pd.DataFrame(latest)
             d["🔥"] = d["temperature_c"].gt(TEMP_LIMIT_C).map({True: "🔥", False: ""})
-            d["timestamp"] = pd.to_datetime(d["timestamp"], format="mixed", errors="coerce").dt.strftime("%d %b %H:%M")
+            d["timestamp"] = pd.to_datetime(d["timestamp"]).dt.strftime("%d %b %H:%M")
             st.dataframe(d[[c_ for c_ in ("🔥", "asset_id", "sensor_id", "placement", "temperature_c", "timestamp", "quality", "source") if c_ in d]],
                          hide_index=True, width="stretch", height=300)
     with r_:
